@@ -1,0 +1,103 @@
+name: Direct Phone-to-Mac IPA Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Free up disk space on runner
+        run: |
+          rm -rf /Users/runner/hostedtoolcache/Android || true
+          df -h
+
+      - name: Start direct upload server & Cloudflare tunnel
+        run: |
+          mkdir -p ~/game_files
+          brew install cloudflared python@3.11 || true
+
+          cat << 'EOF' > ~/upload_server.py
+          import http.server, socketserver, os, cgi
+
+          UPLOAD_DIR = os.path.expanduser("~/game_files")
+          DONE_FLAG = os.path.expanduser("~/upload_done.flag")
+
+          def render_html():
+              items = "".join(
+                  f"<li>{f} ({os.path.getsize(os.path.join(UPLOAD_DIR, f))//1048576} MB)</li>"
+                  for f in os.listdir(UPLOAD_DIR)
+              )
+              return f"""<!DOCTYPE html>
+              <html><body style="font-family:sans-serif;padding:24px;max-width:500px;margin:auto;">
+              <h2>Upload Switch Files to Cloud Mac</h2>
+              <p>Select your <b>Base NSP</b>, <b>Update NSP</b>, and <b>prod.keys</b> (one by one or together):</p>
+              <form method="POST" enctype="multipart/form-data">
+                <input type="file" name="files" multiple style="font-size:16px;margin:16px 0;"><br>
+                <button type="submit" style="font-size:18px;padding:12px 24px;">Upload Files</button>
+              </form>
+              <hr><p>When all 3 files appear below, tap <b>Start Build</b>:</p>
+              <ul>{items}</ul>
+              <form method="POST" action="/done">
+                <button type="submit" style="font-size:18px;padding:12px 24px;background:#2ea44f;color:white;border:none;border-radius:6px;">Start Build Now</button>
+              </form>
+              </body></html>"""
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.send_header("Content-type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(render_html().encode())
+
+              def do_POST(self):
+                  if self.path == "/done":
+                      open(DONE_FLAG, "w").close()
+                      self.send_response(200)
+                      self.end_headers()
+                      self.wfile.write(b"<h2>Upload finished! You can close this tab and watch GitHub Actions.</h2>")
+                      return
+                  form = cgi.FieldStorage(fp=self.rfile, headers=self.headers, environ={'REQUEST_METHOD': 'POST'})
+                  items = form['files'] if isinstance(form['files'], list) else [form['files']]
+                  for item in items:
+                      if item.filename:
+                          with open(os.path.join(UPLOAD_DIR, os.path.basename(item.filename)), 'wb') as f:
+                              while chunk := item.file.read(1024 * 1024):
+                                  f.write(chunk)
+                  self.send_response(303)
+                  self.send_header("Location", "/")
+                  self.end_headers()
+
+          server = socketserver.ThreadingTCPServer(("127.0.0.1", 8080), Handler)
+          server.timeout = 1
+          while not os.path.exists(DONE_FLAG):
+              server.handle_request()
+          EOF
+
+          /opt/homebrew/opt/python@3.11/bin/python3.11 ~/upload_server.py &
+          cloudflared tunnel --url http://127.0.0.1:8080 > ~/tunnel.log 2>&1 &
+          sleep 10
+          echo "=========================================="
+          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' ~/tunnel.log | head -n 1
+          echo "=========================================="
+          while [ ! -f ~/upload_done.flag ]; do sleep 5; done
+
+      - name: Clone NX2Apple and install tools
+        run: |
+          git clone https://github.com ~/NX2Apple
+          cd ~/NX2Apple
+          brew install xcodegen zstd glslang
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic
+
+      - name: Build Slim IPA
+        run: |
+          cd ~/NX2Apple
+          python3 engine/scripts/build_ipa_from_nsp.py ~/game_files -k ~/game_files/prod.keys --allow-other-metal
+
+      - name: Upload built IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naruto-Storm-4-IPA
+          path: ~/game_files/*.ipa
