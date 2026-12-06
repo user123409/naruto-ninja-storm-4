@@ -1,0 +1,137 @@
+name: Direct Phone-to-Mac IPA Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Free up disk space on runner
+        run: |
+          rm -rf /Users/runner/hostedtoolcache/Android || true
+          df -h
+
+      - name: Start chunked upload server & Cloudflare tunnel
+        run: |
+          mkdir -p ~/game_files
+          brew install cloudflared || true
+
+          cat << 'EOF' > ~/upload_server.py
+          import http.server, socketserver, os, urllib.parse
+
+          UPLOAD_DIR = os.path.expanduser("~/game_files")
+          DONE_FLAG = os.path.expanduser("~/upload_done.flag")
+
+          HTML = """<!DOCTYPE html>
+          <html><body style="font-family:sans-serif;padding:24px;max-width:500px;margin:auto;">
+          <h2>Upload Switch Files (50MB Chunks)</h2>
+          <p>Select your <b>Base NSP</b>, <b>Update NSP</b>, and <b>prod.keys</b>:</p>
+          <input type="file" id="picker" multiple style="font-size:16px;margin:12px 0;"><br>
+          <button onclick="uploadAll()" style="font-size:18px;padding:12px 24px;background:#0969da;color:white;border:none;border-radius:6px;">Upload Selected Files</button>
+          <p id="status" style="font-weight:bold;color:#0969da;margin-top:16px;">Ready</p>
+          <hr><p>Uploaded files on Cloud Mac:</p>
+          <ul id="filelist"></ul>
+          <button onclick="startBuild()" style="font-size:18px;padding:12px 24px;background:#2ea44f;color:white;border:none;border-radius:6px;">Start Build Now</button>
+          <script>
+          async function refreshList() {
+            const r = await fetch('/list');
+            document.getElementById('filelist').innerHTML = await r.text();
+          }
+          async function uploadAll() {
+            const files = document.getElementById('picker').files;
+            const CHUNK = 50 * 1024 * 1024;
+            for (const file of files) {
+              const total = Math.ceil(file.size / CHUNK) || 1;
+              for (let i = 0; i < total; i++) {
+                const slice = file.slice(i * CHUNK, (i + 1) * CHUNK);
+                const pct = Math.round(((i + 1) / total) * 100);
+                document.getElementById('status').innerText = `Uploading ${file.name}: ${pct}% (${i+1}/${total})`;
+                const res = await fetch('/chunk?name=' + encodeURIComponent(file.name) + '&append=' + (i > 0 ? '1' : '0'), {
+                  method: 'POST',
+                  body: slice
+                });
+                if (!res.ok) { document.getElementById('status').innerText = 'Error on chunk ' + i; return; }
+              }
+              await refreshList();
+            }
+            document.getElementById('status').innerText = 'All selected files uploaded!';
+          }
+          async function startBuild() {
+            await fetch('/done', {method: 'POST'});
+            document.body.innerHTML = '<h2>Upload finished! Switch back to GitHub Actions now.</h2>';
+          }
+          refreshList();
+          </script></body></html>"""
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path == "/list":
+                      items = "".join(
+                          f"<li>{f} ({os.path.getsize(os.path.join(UPLOAD_DIR, f))//1048576} MB)</li>"
+                          for f in os.listdir(UPLOAD_DIR)
+                      )
+                      self.send_response(200)
+                      self.end_headers()
+                      self.wfile.write(items.encode())
+                      return
+                  self.send_response(200)
+                  self.send_header("Content-type", "text/html")
+                  self.end_headers()
+                  self.wfile.write(HTML.encode())
+
+              def do_POST(self):
+                  if self.path == "/done":
+                      open(DONE_FLAG, "w").close()
+                      self.send_response(200)
+                      self.end_headers()
+                      return
+                  parsed = urllib.parse.urlparse(self.path)
+                  if parsed.path == "/chunk":
+                      qs = urllib.parse.parse_qs(parsed.query)
+                      name = os.path.basename(qs["name"][0])
+                      mode = "ab" if qs.get("append", ["0"])[0] == "1" else "wb"
+                      length = int(self.headers.get("Content-Length", 0))
+                      with open(os.path.join(UPLOAD_DIR, name), mode) as f:
+                          rem = length
+                          while rem > 0:
+                              buf = self.rfile.read(min(1048576, rem))
+                              if not buf: break
+                              f.write(buf)
+                              rem -= len(buf)
+                      self.send_response(200)
+                      self.end_headers()
+
+          server = socketserver.ThreadingTCPServer(("127.0.0.1", 8080), Handler)
+          server.timeout = 1
+          while not os.path.exists(DONE_FLAG):
+              server.handle_request()
+          EOF
+
+          python3 ~/upload_server.py &
+          cloudflared tunnel --url http://127.0.0.1:8080 > ~/tunnel.log 2>&1 &
+          sleep 10
+          echo "=========================================="
+          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' ~/tunnel.log | head -n 1
+          echo "=========================================="
+          while [ ! -f ~/upload_done.flag ]; do sleep 5; done
+
+      - name: Clone NX2Apple and install tools
+        run: |
+          git clone https://github.com ~/NX2Apple
+          cd ~/NX2Apple
+          brew install xcodegen zstd glslang
+          python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic
+
+      - name: Build Slim IPA
+        run: |
+          cd ~/NX2Apple
+          python3 engine/scripts/build_ipa_from_nsp.py ~/game_files -k ~/game_files/prod.keys --allow-other-metal
+
+      - name: Upload built IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naruto-Storm-4-IPA
+          path: ~/game_files/*.ipa
