@@ -20,40 +20,57 @@ jobs:
           brew install cloudflared || true
 
           cat << 'EOF' > ~/upload_server.py
-          import http.server, socketserver, os, urllib.parse
+          import http.server, socketserver, os, urllib.parse, json
 
           UPLOAD_DIR = os.path.expanduser("~/game_files")
           DONE_FLAG = os.path.expanduser("~/upload_done.flag")
 
           HTML = """<!DOCTYPE html>
           <html><body style="font-family:sans-serif;padding:24px;max-width:500px;margin:auto;">
-          <h2>Upload Switch Files (50MB Chunks)</h2>
+          <h2>Upload Switch Files (Auto-Resume)</h2>
           <p>Select your <b>Base NSP</b>, <b>Update NSP</b>, and <b>prod.keys</b>:</p>
           <input type="file" id="picker" multiple style="font-size:16px;margin:12px 0;"><br>
-          <button onclick="uploadAll()" style="font-size:18px;padding:12px 24px;background:#0969da;color:white;border:none;border-radius:6px;">Upload Selected Files</button>
+          <button onclick="uploadAll()" style="font-size:18px;padding:12px 24px;background:#0969da;color:white;border:none;border-radius:6px;">Upload / Resume Files</button>
           <p id="status" style="font-weight:bold;color:#0969da;margin-top:16px;">Ready</p>
           <hr><p>Uploaded files on Cloud Mac:</p>
           <ul id="filelist"></ul>
           <button onclick="startBuild()" style="font-size:18px;padding:12px 24px;background:#2ea44f;color:white;border:none;border-radius:6px;">Start Build Now</button>
           <script>
+          async function getSizes() {
+            const r = await fetch('/sizes');
+            return await r.json();
+          }
           async function refreshList() {
-            const r = await fetch('/list');
-            document.getElementById('filelist').innerHTML = await r.text();
+            const sizes = await getSizes();
+            document.getElementById('filelist').innerHTML = Object.entries(sizes)
+              .map(([k, v]) => `<li>${k} (${Math.floor(v/1048576)} MB)</li>`).join('');
+            return sizes;
           }
           async function uploadAll() {
             const files = document.getElementById('picker').files;
-            const CHUNK = 50 * 1024 * 1024;
+            const CHUNK = 20 * 1024 * 1024;
+            const sizes = await refreshList();
             for (const file of files) {
-              const total = Math.ceil(file.size / CHUNK) || 1;
-              for (let i = 0; i < total; i++) {
-                const slice = file.slice(i * CHUNK, (i + 1) * CHUNK);
-                const pct = Math.round(((i + 1) / total) * 100);
-                document.getElementById('status').innerText = `Uploading ${file.name}: ${pct}% (${i+1}/${total})`;
-                const res = await fetch('/chunk?name=' + encodeURIComponent(file.name) + '&append=' + (i > 0 ? '1' : '0'), {
-                  method: 'POST',
-                  body: slice
-                });
-                if (!res.ok) { document.getElementById('status').innerText = 'Error on chunk ' + i; return; }
+              let offset = sizes[file.name] || 0;
+              if (offset > file.size) offset = 0;
+              while (offset < file.size) {
+                const slice = file.slice(offset, offset + CHUNK);
+                const pct = Math.min(100, Math.round(((offset + slice.size) / file.size) * 100));
+                document.getElementById('status').innerText = `Uploading ${file.name}: ${pct}% (${Math.floor(offset/1048576)} / ${Math.floor(file.size/1048576)} MB)`;
+                let ok = false;
+                for (let attempt = 1; attempt <= 15; attempt++) {
+                  try {
+                    const res = await fetch('/chunk?name=' + encodeURIComponent(file.name) + '&offset=' + offset, {
+                      method: 'POST',
+                      body: slice
+                    });
+                    if (res.ok) { ok = true; break; }
+                  } catch (e) {}
+                  document.getElementById('status').innerText = `Retrying ${file.name} at ${pct}% (try ${attempt}/15)...`;
+                  await new Promise(r => setTimeout(r, 2000));
+                }
+                if (!ok) { document.getElementById('status').innerText = 'Paused—tap Upload / Resume Files again to continue!'; return; }
+                offset += slice.size;
               }
               await refreshList();
             }
@@ -68,14 +85,12 @@ jobs:
 
           class Handler(http.server.BaseHTTPRequestHandler):
               def do_GET(self):
-                  if self.path == "/list":
-                      items = "".join(
-                          f"<li>{f} ({os.path.getsize(os.path.join(UPLOAD_DIR, f))//1048576} MB)</li>"
-                          for f in os.listdir(UPLOAD_DIR)
-                      )
+                  if self.path == "/sizes":
+                      sizes = {f: os.path.getsize(os.path.join(UPLOAD_DIR, f)) for f in os.listdir(UPLOAD_DIR)}
                       self.send_response(200)
+                      self.send_header("Content-type", "application/json")
                       self.end_headers()
-                      self.wfile.write(items.encode())
+                      self.wfile.write(json.dumps(sizes).encode())
                       return
                   self.send_response(200)
                   self.send_header("Content-type", "text/html")
@@ -92,9 +107,12 @@ jobs:
                   if parsed.path == "/chunk":
                       qs = urllib.parse.parse_qs(parsed.query)
                       name = os.path.basename(qs["name"][0])
-                      mode = "ab" if qs.get("append", ["0"])[0] == "1" else "wb"
+                      offset = int(qs.get("offset", ["0"])[0])
                       length = int(self.headers.get("Content-Length", 0))
-                      with open(os.path.join(UPLOAD_DIR, name), mode) as f:
+                      path = os.path.join(UPLOAD_DIR, name)
+                      mode = "r+b" if (offset > 0 and os.path.exists(path)) else "wb"
+                      with open(path, mode) as f:
+                          f.seek(offset)
                           rem = length
                           while rem > 0:
                               buf = self.rfile.read(min(1048576, rem))
