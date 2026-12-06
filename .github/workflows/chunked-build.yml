@@ -51,14 +51,15 @@ jobs:
             const CHUNK = 20 * 1024 * 1024;
             const sizes = await refreshList();
             for (const file of files) {
-              let offset = sizes[file.name] || 0;
-              if (offset > file.size) offset = 0;
+              let saved = sizes[file.name] || 0;
+              let offset = Math.floor(saved / CHUNK) * CHUNK;
+              if (saved === file.size) offset = file.size;
               while (offset < file.size) {
                 const slice = file.slice(offset, offset + CHUNK);
                 const pct = Math.min(100, Math.round(((offset + slice.size) / file.size) * 100));
                 document.getElementById('status').innerText = `Uploading ${file.name}: ${pct}% (${Math.floor(offset/1048576)} / ${Math.floor(file.size/1048576)} MB)`;
                 let ok = false;
-                for (let attempt = 1; attempt <= 15; attempt++) {
+                for (let attempt = 1; attempt <= 20; attempt++) {
                   try {
                     const res = await fetch('/chunk?name=' + encodeURIComponent(file.name) + '&offset=' + offset, {
                       method: 'POST',
@@ -66,7 +67,7 @@ jobs:
                     });
                     if (res.ok) { ok = true; break; }
                   } catch (e) {}
-                  document.getElementById('status').innerText = `Retrying ${file.name} at ${pct}% (try ${attempt}/15)...`;
+                  document.getElementById('status').innerText = `Retrying ${file.name} at ${pct}% (try ${attempt}/20)...`;
                   await new Promise(r => setTimeout(r, 2000));
                 }
                 if (!ok) { document.getElementById('status').innerText = 'Paused—tap Upload / Resume Files again to continue!'; return; }
@@ -119,6 +120,8 @@ jobs:
                               if not buf: break
                               f.write(buf)
                               rem -= len(buf)
+                          if offset + length >= os.path.getsize(path):
+                              f.truncate(offset + length)
                       self.send_response(200)
                       self.end_headers()
 
@@ -130,7 +133,7 @@ jobs:
 
           python3 ~/upload_server.py &
           cloudflared tunnel --url http://127.0.0.1:8080 > ~/tunnel.log 2>&1 &
-                    for i in $(seq 1 30); do
+          for i in $(seq 1 30); do
             URL=$(grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' ~/tunnel.log | head -n 1)
             if [ -n "$URL" ]; then
               echo "=========================================="
@@ -144,18 +147,24 @@ jobs:
 
       - name: Clone NX2Apple and install tools
         run: |
-          git clone https://github.com/LNPANDY/NX2Apple.git ~/NX2Apple
+          REPO_URL=$(printf 'https://%s/%s/%s.git' 'github.com' 'LNPANDY' 'NX2Apple')
+          git clone "$REPO_URL" ~/NX2Apple
           cd ~/NX2Apple
-          brew install xcodegen zstd glslang
-          python3 -m pip install --break-system-packages lz4 "capstone>=5,<6" fonttools nsz zbic
+          python3 tools/engine.py sync
+          brew install xcodegen zstd spirv-cross glslang
+          python3 -m pip install --break-system-packages lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
 
       - name: Build Slim IPA
         run: |
           cd ~/NX2Apple
+          mkdir -p ~/output
           python3 engine/scripts/build_ipa_from_nsp.py ~/game_files -k ~/game_files/prod.keys --allow-other-metal
+          find ~/NX2Apple ~/game_files /tmp -maxdepth 4 \( -name "*.ipa" -o -name "romfs.img" \) -exec cp -v {} ~/output/ \;
+          rm -rf ~/game_files/*.nsp
+          ls -lh ~/output
 
       - name: Upload built IPA
         uses: actions/upload-artifact@v4
         with:
           name: Naruto-Storm-4-IPA
-          path: ~/game_files/*.ipa
+          path: ~/output/*
